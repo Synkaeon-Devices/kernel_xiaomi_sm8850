@@ -35,11 +35,19 @@ enum mca_thermal_sysfs_attr_ele {
 #define CHARGE_TEMP_CUTOFF_MAX_C 45
 #define CHARGE_TEMP_CUTOFF_POLL_MS 2000
 #define CHARGE_TEMP_CUTOFF_MIN_MA 500
+#define CHARGE_TEMP_CUTOFF_SOFT_FLOOR_MA 1200
 #define CHARGE_TEMP_CUTOFF_MAX_MA 18400
 #define CHARGE_TEMP_CUTOFF_RELEASE_DC 15
 #define CHARGE_TEMP_CUTOFF_APPROACH_DC 5
 #define CHARGE_TEMP_CUTOFF_EMERG_LEVEL 14
 #define CHARGE_TEMP_CUTOFF_HARD_DC 470
+#define CHARGE_TEMP_CUTOFF_RECOVER_DC 440
+
+#define WIRED_THERMAL_SLEW_POLL_MS 1000
+#define WIRED_THERMAL_SLEW_DOWN_MA 500
+#define WIRED_THERMAL_SLEW_DOWN_HOT_MA 800
+#define WIRED_THERMAL_SLEW_HOT_LEVEL 11
+#define WIRED_THERMAL_SLEW_UP_MA 400
 
 #define MAX_THERMAL_LEVEL 16
 enum mca_thermal_mode_ele {
@@ -143,11 +151,17 @@ struct mca_thermal_info {
 	struct delayed_work init_voter_work;
 	struct delayed_work strategy_fail_work;
 	struct delayed_work rerun_limit_work;
+	struct delayed_work wired_slew_work;
+	struct mutex wired_slew_lock;
+	int wired_slew_curr;
+	int wired_slew_target;
+	int wired_slew_level;
 	struct delayed_work temp_cutoff_work;
 	struct mutex temp_cutoff_lock;
 	int charge_temp_cutoff;
 	int temp_cutoff_curr;
 	int temp_cutoff_prev_temp;
+	int temp_cutoff_filt_cd;
 	bool temp_cutoff_has_prev;
 	bool temp_cutoff_fallback;
 	int support_wireless;

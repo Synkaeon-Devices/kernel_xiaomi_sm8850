@@ -312,8 +312,15 @@ static void mca_charger_thermal_handle_limit(struct mca_thermal_ctrl_info *ctrl,
 	bool cancel_iin_limit = false;
 	bool bypass_thermal = false;
 	bool custom_temp_ctrl = false;
+	bool immediate = false;
 	int cutoff, cutoff_curr;
 	bool fallback;
+	int target_cp = 0;
+	int slew_vote = 0;
+	int ibat_ua = 0;
+	int ibat_ma = 0;
+	bool use_slew = false;
+	bool need_seed = false;
 
 	ktime_get_boottime_ts64(&ts);
 	if ((u64)ts.tv_sec < 60) {
@@ -389,6 +396,12 @@ static void mca_charger_thermal_handle_limit(struct mca_thermal_ctrl_info *ctrl,
 	}
 
 	if (ctrl->wired_thermal_remove || bypass_thermal) {
+		mutex_lock(&info->wired_slew_lock);
+		cancel_delayed_work(&info->wired_slew_work);
+		info->wired_slew_curr = 0;
+		info->wired_slew_target = 0;
+		info->wired_slew_level = thermal_level;
+
 		if (!ctrl->thermal_removed) {
 			for (i = 0; i < THERMAL_MODE_MAX; i++)
 				mca_vote(voter[i], "mca_thermal", false,
@@ -397,20 +410,93 @@ static void mca_charger_thermal_handle_limit(struct mca_thermal_ctrl_info *ctrl,
 			mca_log_info("wired thermal bypassed (remove=%d, cutoff=%d)\n",
 				     ctrl->wired_thermal_remove, bypass_thermal);
 		}
+		mutex_unlock(&info->wired_slew_lock);
 	} else {
 		if (ctrl->thermal_removed) {
 			ctrl->thermal_removed = false;
 			mca_log_info("wired thermal restored\n");
 		}
 
+		immediate = custom_temp_ctrl ||
+			    thermal_level >= CHARGE_TEMP_CUTOFF_EMERG_LEVEL;
+
+		if (!immediate) {
+			for (i = THERMAL_MODE_DIV1_SINGLE_CURR;
+			     i < THERMAL_MODE_MAX; i++) {
+				if (chg_curr[i] > 0 &&
+				    (!target_cp || chg_curr[i] < target_cp))
+					target_cp = chg_curr[i];
+			}
+
+			mutex_lock(&info->wired_slew_lock);
+			if (info->wired_slew_curr == 0 && target_cp > 0)
+				need_seed = true;
+			mutex_unlock(&info->wired_slew_lock);
+
+			if (need_seed &&
+			    !strategy_class_fg_ops_get_current(&ibat_ua))
+				ibat_ma = -ibat_ua / 1000;
+		}
+
+		/*
+		 * Hold wired_slew_lock across mca_vote() and schedule/cancel so
+		 * wired_slew_work can never overwrite an immediate/emergency
+		 * thermal level or a disconnect vote after being cancelled.
+		 */
+		mutex_lock(&info->wired_slew_lock);
+		if (!READ_ONCE(info->online)) {
+			cancel_delayed_work(&info->wired_slew_work);
+			info->wired_slew_curr = 0;
+			info->wired_slew_target = 0;
+			mutex_unlock(&info->wired_slew_lock);
+			return;
+		}
+
+		if (immediate) {
+			cancel_delayed_work(&info->wired_slew_work);
+			info->wired_slew_curr = 0;
+			info->wired_slew_target = 0;
+			info->wired_slew_level = thermal_level;
+		} else {
+			info->wired_slew_level = thermal_level;
+			info->wired_slew_target = target_cp;
+			if (info->wired_slew_curr == 0 &&
+			    ibat_ma > target_cp && target_cp > 0) {
+				info->wired_slew_curr = clamp(
+					ibat_ma, target_cp,
+					CHARGE_TEMP_CUTOFF_MAX_MA);
+				slew_vote = info->wired_slew_curr;
+				use_slew = true;
+			} else if (info->wired_slew_curr == 0) {
+				info->wired_slew_curr = target_cp;
+			} else if (info->wired_slew_curr > 0 &&
+				   info->wired_slew_curr != target_cp) {
+				slew_vote = info->wired_slew_curr;
+				use_slew = true;
+			}
+
+			if (use_slew &&
+			    !delayed_work_pending(&info->wired_slew_work))
+				schedule_delayed_work(
+					&info->wired_slew_work,
+					msecs_to_jiffies(
+						WIRED_THERMAL_SLEW_POLL_MS));
+		}
+
 		for (i = THERMAL_MODE_BUCK_5V_ICH; i < THERMAL_MODE_MAX; i++) {
-			if (chg_curr[i])
+			int vote_curr = chg_curr[i];
+
+			if (use_slew && i >= THERMAL_MODE_DIV1_SINGLE_CURR)
+				vote_curr = slew_vote;
+
+			if (vote_curr)
 				mca_vote(voter[i], "mca_thermal", true,
-					 chg_curr[i]);
+					 vote_curr);
 			else
 				mca_vote(voter[i], "mca_thermal", false,
-					 chg_curr[i]);
+					 vote_curr);
 		}
+		mutex_unlock(&info->wired_slew_lock);
 
 		if (custom_temp_ctrl) {
 			cancel_iin_limit = true;
@@ -1096,6 +1182,86 @@ static void mca_charger_thermal_init_voter_work(struct work_struct *work)
 				      msecs_to_jiffies(1000));
 }
 
+static void mca_charger_thermal_wired_slew_work(struct work_struct *work)
+{
+	struct mca_thermal_info *info = container_of(
+		work, struct mca_thermal_info, wired_slew_work.work);
+	int cur, target, level, next_curr, goal, base_step, step;
+	int cutoff;
+	bool fallback;
+	bool keep_going = false;
+	bool release_vote = false;
+	int i;
+
+	mutex_lock(&info->temp_cutoff_lock);
+	cutoff = info->charge_temp_cutoff;
+	fallback = info->temp_cutoff_fallback;
+	mutex_unlock(&info->temp_cutoff_lock);
+
+	mutex_lock(&info->wired_slew_lock);
+	if (!READ_ONCE(info->online) || !info->wired_ctrl_info.voter_ok ||
+	    READ_ONCE(info->wired_ctrl_info.wired_thermal_remove)) {
+		info->wired_slew_curr = 0;
+		info->wired_slew_target = 0;
+		mutex_unlock(&info->wired_slew_lock);
+		return;
+	}
+
+	level = info->wired_slew_level;
+	if (level >= CHARGE_TEMP_CUTOFF_EMERG_LEVEL ||
+	    (cutoff > 0 && !fallback)) {
+		info->wired_slew_curr = 0;
+		info->wired_slew_target = 0;
+		mutex_unlock(&info->wired_slew_lock);
+		return;
+	}
+
+	cur = info->wired_slew_curr;
+	target = info->wired_slew_target;
+	if (cur <= 0 || cur == target) {
+		mutex_unlock(&info->wired_slew_lock);
+		return;
+	}
+
+	goal = (target > 0) ? target : CHARGE_TEMP_CUTOFF_MAX_MA;
+	if (cur > goal) {
+		base_step = (level >= WIRED_THERMAL_SLEW_HOT_LEVEL) ?
+				    WIRED_THERMAL_SLEW_DOWN_HOT_MA :
+				    WIRED_THERMAL_SLEW_DOWN_MA;
+		step = max(base_step, (cur - goal) / 4);
+		next_curr = max(cur - step, goal);
+	} else {
+		next_curr = min(cur + WIRED_THERMAL_SLEW_UP_MA, goal);
+	}
+
+	if (target == 0 && next_curr >= CHARGE_TEMP_CUTOFF_MAX_MA) {
+		info->wired_slew_curr = 0;
+		next_curr = 0;
+		release_vote = true;
+	} else {
+		info->wired_slew_curr = next_curr;
+		if (next_curr != target)
+			keep_going = true;
+	}
+
+	for (i = THERMAL_MODE_DIV1_SINGLE_CURR; i < THERMAL_MODE_MAX; i++) {
+		if (release_vote || !next_curr)
+			mca_vote(info->wired_voter[i], "mca_thermal", false, 0);
+		else
+			mca_vote(info->wired_voter[i], "mca_thermal", true,
+				 next_curr);
+	}
+
+	mca_log_debug("wired_slew: %d -> %d mA (target=%d, level=%d)\n",
+		      cur, next_curr, target, level);
+
+	if (keep_going)
+		schedule_delayed_work(
+			&info->wired_slew_work,
+			msecs_to_jiffies(WIRED_THERMAL_SLEW_POLL_MS));
+	mutex_unlock(&info->wired_slew_lock);
+}
+
 static void mca_charger_thermal_temp_cutoff_work(struct work_struct *work)
 {
 	struct mca_thermal_info *info = container_of(
@@ -1103,9 +1269,10 @@ static void mca_charger_thermal_temp_cutoff_work(struct work_struct *work)
 	int batt_temp = 0;
 	int ibat_ua = 0;
 	int ibat_ma = 0;
-	int target_dc;
-	int err;
-	int dtemp = 0;
+	int target_cd;
+	int filt_cd;
+	int err_cd;
+	int dtemp_cd = 0;
 	int cur;
 	int next_curr;
 	bool next_fallback = false;
@@ -1134,6 +1301,7 @@ static void mca_charger_thermal_temp_cutoff_work(struct work_struct *work)
 	wls_on = info->wls_online != 0;
 	cur = info->temp_cutoff_curr;
 	next_curr = cur;
+	next_fallback = info->temp_cutoff_fallback;
 
 	if (ret) {
 		mca_log_err("temp_cutoff: batt temp read failed, falling back to stock thermal\n");
@@ -1142,85 +1310,124 @@ static void mca_charger_thermal_temp_cutoff_work(struct work_struct *work)
 		goto update_locked;
 	}
 
-	if (info->temp_cutoff_has_prev)
-		dtemp = batt_temp - info->temp_cutoff_prev_temp;
+	if (!info->temp_cutoff_has_prev) {
+		filt_cd = batt_temp * 10;
+		dtemp_cd = 0;
+	} else {
+		/* Rounded EMA filter in centidegrees C (avoids truncation bias) */
+		int sum_cd = info->temp_cutoff_filt_cd * 3 + batt_temp * 10;
+
+		filt_cd = (sum_cd >= 0) ? (sum_cd + 2) / 4 : (sum_cd - 2) / 4;
+		dtemp_cd = filt_cd - info->temp_cutoff_filt_cd;
+	}
 	info->temp_cutoff_prev_temp = batt_temp;
+	info->temp_cutoff_filt_cd = filt_cd;
 	info->temp_cutoff_has_prev = true;
 
-	target_dc = info->charge_temp_cutoff * 10;
-	err = batt_temp - target_dc;
+	target_cd = info->charge_temp_cutoff * 100;
+	err_cd = filt_cd - target_cd;
 
 	if (batt_temp >= CHARGE_TEMP_CUTOFF_HARD_DC) {
 		/* Approaching JEITA ceiling: hand back to stock thermal immediately */
-		mca_log_err("temp_cutoff: batt=%d dC >= hard limit, falling back to stock thermal\n",
-			    batt_temp);
+		if (!next_fallback)
+			mca_log_err("temp_cutoff: batt=%d dC >= hard limit, falling back to stock thermal\n",
+				    batt_temp);
 		next_fallback = true;
 		next_curr = 0;
-	} else if (err >= 20) {
-		/* Significant overshoot (>= +2.0 C): immediate floor */
-		next_curr = CHARGE_TEMP_CUTOFF_MIN_MA;
-	} else if (err <= -CHARGE_TEMP_CUTOFF_RELEASE_DC) {
-		/* Well below target: ramp up quickly or run unthrottled */
+	} else if (next_fallback) {
+		/* Resume only once cooled below both hard-recovery and target */
+		int recover_dc = min(CHARGE_TEMP_CUTOFF_RECOVER_DC,
+				     info->charge_temp_cutoff * 10 -
+					     CHARGE_TEMP_CUTOFF_APPROACH_DC);
+
+		if (batt_temp <= recover_dc) {
+			mca_log_info("temp_cutoff: batt=%d dC cooled, resuming custom target %d C\n",
+				     batt_temp, info->charge_temp_cutoff);
+			next_fallback = false;
+			next_curr = (ibat_ma >=
+				     CHARGE_TEMP_CUTOFF_SOFT_FLOOR_MA) ?
+					    clamp(ibat_ma,
+						  CHARGE_TEMP_CUTOFF_SOFT_FLOOR_MA,
+						  CHARGE_TEMP_CUTOFF_MAX_MA) :
+					    0;
+			info->temp_cutoff_has_prev = false;
+		}
+	} else if (err_cd >= 300) {
+		/* Extreme overshoot (>= +3.0 C): firm ramp down to minimum */
+		if (cur == 0)
+			cur = clamp(ibat_ma >= CHARGE_TEMP_CUTOFF_MIN_MA ?
+					    ibat_ma : 12000,
+				    CHARGE_TEMP_CUTOFF_MIN_MA,
+				    CHARGE_TEMP_CUTOFF_MAX_MA);
+		next_curr = max(cur - 1500, CHARGE_TEMP_CUTOFF_MIN_MA);
+	} else if (err_cd >= 200) {
+		/* High overshoot (+2.0..+2.9 C): firm ramp to soft floor */
+		if (cur == 0)
+			cur = clamp(ibat_ma >= CHARGE_TEMP_CUTOFF_SOFT_FLOOR_MA ?
+					    ibat_ma : 12000,
+				    CHARGE_TEMP_CUTOFF_SOFT_FLOOR_MA,
+				    CHARGE_TEMP_CUTOFF_MAX_MA);
+		next_curr = max(cur - 1200, CHARGE_TEMP_CUTOFF_SOFT_FLOOR_MA);
+	} else if (err_cd <= -(CHARGE_TEMP_CUTOFF_RELEASE_DC * 10)) {
+		/* Well below target: glide back up smoothly */
 		if (cur > 0) {
-			next_curr = cur + 1000;
+			next_curr = cur + 600;
 			if (next_curr >= CHARGE_TEMP_CUTOFF_MAX_MA)
 				next_curr = 0;
 		} else {
 			next_curr = 0;
 		}
-	} else if (err < 0) {
+	} else if (err_cd < 0) {
 		/* Approaching target (within 1.5 C below target) */
 		if (cur == 0) {
-			if (err >= -CHARGE_TEMP_CUTOFF_APPROACH_DC && dtemp > 0) {
-				int seed = (ibat_ma >= CHARGE_TEMP_CUTOFF_MIN_MA) ?
+			if (err_cd >= -(CHARGE_TEMP_CUTOFF_APPROACH_DC * 10) &&
+			    dtemp_cd >= 5) {
+				int seed = (ibat_ma >=
+					    CHARGE_TEMP_CUTOFF_SOFT_FLOOR_MA) ?
 						   ibat_ma : 12000;
-				next_curr = clamp(seed - dtemp * 300,
-						  CHARGE_TEMP_CUTOFF_MIN_MA,
-						  CHARGE_TEMP_CUTOFF_MAX_MA);
+				step = clamp(-(dtemp_cd * 40), -500, 0);
+				next_curr = clamp(
+					seed + step,
+					CHARGE_TEMP_CUTOFF_SOFT_FLOOR_MA,
+					CHARGE_TEMP_CUTOFF_MAX_MA);
 			}
 		} else {
-			if (dtemp > 0 && err >= -CHARGE_TEMP_CUTOFF_APPROACH_DC) {
-				step = -(dtemp * 300);
-			} else if (err <= -CHARGE_TEMP_CUTOFF_APPROACH_DC &&
-				   dtemp <= 0) {
-				step = (err <= -10) ? 500 : 300;
-			} else if (err <= -3 && dtemp < 0) {
-				step = 200;
+			if (dtemp_cd >= 5 &&
+			    err_cd >= -(CHARGE_TEMP_CUTOFF_APPROACH_DC * 10)) {
+				step = clamp(-(dtemp_cd * 40), -500, 0);
+			} else if (err_cd <= -30 && dtemp_cd <= 2) {
+				step = (err_cd <= -100) ? 400 : 200;
 			}
 			next_curr = cur + step;
 			if (next_curr >= CHARGE_TEMP_CUTOFF_MAX_MA)
 				next_curr = 0;
-			else if (next_curr < CHARGE_TEMP_CUTOFF_MIN_MA)
-				next_curr = CHARGE_TEMP_CUTOFF_MIN_MA;
+			else if (next_curr < CHARGE_TEMP_CUTOFF_SOFT_FLOOR_MA)
+				next_curr = CHARGE_TEMP_CUTOFF_SOFT_FLOOR_MA;
 		}
 	} else {
-		/* At or above target temperature: regulate smoothly to hold target */
+		/* At or above target temperature: regulate smoothly without cliffs */
 		if (cur == 0) {
-			cur = (ibat_ma >= CHARGE_TEMP_CUTOFF_MIN_MA) ?
+			cur = (ibat_ma >= CHARGE_TEMP_CUTOFF_SOFT_FLOOR_MA) ?
 				      ibat_ma : 12000;
-			cur = clamp(cur, CHARGE_TEMP_CUTOFF_MIN_MA,
+			cur = clamp(cur, CHARGE_TEMP_CUTOFF_SOFT_FLOOR_MA,
 				    CHARGE_TEMP_CUTOFF_MAX_MA);
-		} else if (ibat_ma >= CHARGE_TEMP_CUTOFF_MIN_MA &&
+		} else if (ibat_ma >= CHARGE_TEMP_CUTOFF_SOFT_FLOOR_MA &&
 			   cur > ibat_ma + 1000) {
 			/* Anti-windup during CV taper */
 			cur = ibat_ma;
 		}
 
-		if (err == 0) {
-			if (dtemp > 0)
-				step = -(dtemp * 400);
-			else
-				step = 0;
+		if (dtemp_cd <= -5) {
+			/* Already cooling toward target: hold steady */
+			step = 0;
 		} else {
-			step = -(err * 150);
-			if (dtemp > 0)
-				step -= dtemp * 400;
-			else if (dtemp < 0)
-				step /= 2;
+			step = -(err_cd * 10);
+			if (dtemp_cd >= 4)
+				step -= dtemp_cd * 40;
 		}
 
-		step = clamp(step, -2500, 0);
-		next_curr = clamp(cur + step, CHARGE_TEMP_CUTOFF_MIN_MA,
+		step = clamp(step, -1200, 0);
+		next_curr = clamp(cur + step, CHARGE_TEMP_CUTOFF_SOFT_FLOOR_MA,
 				  CHARGE_TEMP_CUTOFF_MAX_MA);
 	}
 
@@ -1228,9 +1435,9 @@ update_locked:
 	if (next_curr != info->temp_cutoff_curr ||
 	    next_fallback != info->temp_cutoff_fallback) {
 		mca_log_info(
-			"temp_cutoff: batt=%d dC (d=%d), target=%d C, ibat=%d mA, limit=%d->%d mA, fallback=%d->%d\n",
-			batt_temp, dtemp, info->charge_temp_cutoff, ibat_ma,
-			info->temp_cutoff_curr, next_curr,
+			"temp_cutoff: batt=%d dC (filt=%d cC, d=%d), target=%d C, ibat=%d mA, limit=%d->%d mA, fallback=%d->%d\n",
+			batt_temp, filt_cd, dtemp_cd, info->charge_temp_cutoff,
+			ibat_ma, info->temp_cutoff_curr, next_curr,
 			info->temp_cutoff_fallback, next_fallback);
 		info->temp_cutoff_curr = next_curr;
 		info->temp_cutoff_fallback = next_fallback;
@@ -1729,8 +1936,13 @@ static int mca_charger_thermal_process_event(int event, int value, void *data)
 				msecs_to_jiffies(
 					THERMAL_FAIL_WORK_START_DELAY_MS));
 		} else {
+			mutex_lock(&info->wired_slew_lock);
+			cancel_delayed_work(&info->wired_slew_work);
+			info->wired_slew_curr = 0;
+			info->wired_slew_target = 0;
 			thermal_wire_soft_strategy_reset(info);
 			mca_charger_thermal_poweroff_clear_voter(info);
+			mutex_unlock(&info->wired_slew_lock);
 			if (stop_work) {
 				cancel_delayed_work(&info->temp_cutoff_work);
 				cancel_delayed_work(&info->strategy_fail_work);
@@ -1839,12 +2051,15 @@ static int mca_charger_thermal_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, info);
 	mca_charger_thermal_parse_dt(info);
 	mutex_init(&info->temp_cutoff_lock);
+	mutex_init(&info->wired_slew_lock);
 	INIT_DELAYED_WORK(&info->init_voter_work,
 			  mca_charger_thermal_init_voter_work);
 	INIT_DELAYED_WORK(&info->strategy_fail_work,
 			  mca_charger_thermal_strategy_fail_work);
 	INIT_DELAYED_WORK(&info->rerun_limit_work,
 			  mca_charger_thermal_rerun_limit_work);
+	INIT_DELAYED_WORK(&info->wired_slew_work,
+			  mca_charger_thermal_wired_slew_work);
 	INIT_DELAYED_WORK(&info->temp_cutoff_work,
 			  mca_charger_thermal_temp_cutoff_work);
 	mca_charger_thermal_create_group(info->dev);
@@ -1886,6 +2101,7 @@ static void mca_charger_thermal_remove(struct platform_device *pdev)
 	mca_charger_thermal_remove_group(&pdev->dev);
 	if (info) {
 		cancel_delayed_work_sync(&info->temp_cutoff_work);
+		cancel_delayed_work_sync(&info->wired_slew_work);
 		cancel_delayed_work_sync(&info->strategy_fail_work);
 		cancel_delayed_work_sync(&info->rerun_limit_work);
 		cancel_delayed_work_sync(&info->init_voter_work);
@@ -1898,6 +2114,7 @@ static void mca_charger_thermal_shutdown(struct platform_device *pdev)
 
 	if (info) {
 		cancel_delayed_work_sync(&info->temp_cutoff_work);
+		cancel_delayed_work_sync(&info->wired_slew_work);
 		cancel_delayed_work_sync(&info->strategy_fail_work);
 		cancel_delayed_work_sync(&info->rerun_limit_work);
 		cancel_delayed_work_sync(&info->init_voter_work);
